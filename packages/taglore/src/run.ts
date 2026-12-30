@@ -2,6 +2,7 @@ import { collectChanges, DEFAULT_EXCLUDES, normalizePaths, type ChangeSet } from
 import { type EvidenceMode, type EvidenceReport, renderEvidenceMarkdown, skippedEvidence, verifyEvidence } from "./evidence.js";
 import { fallbackNotes } from "./fallback.js";
 import { buildHistory, HISTORY_ASSET_NAME } from "./history.js";
+import { renderPortal } from "./portal.js";
 import { renderPreview } from "./preview.js";
 import { git, isShallow, listTags, refDate, resolveRef } from "./git.js";
 import { renderMarkdown } from "./markdown.js";
@@ -10,12 +11,16 @@ import { buildPromptWithReport, type ContextReport, extractJson } from "./prompt
 import { fillPlaceholders, loadFacts, type ReleaseVars } from "./facts.js";
 import { buildSupport } from "./support.js";
 import { buildVdr } from "./security/vdr.js";
+import { localesFor, translateNotes } from "./translate.js";
+import { evaluatePolicy, PolicySchema } from "./policy.js";
 import { buildEvidenceIndex } from "./evidence-index.js";
 import { compileTerms, evaluateAnswer, repairPrompt, styleIssues, type WritingStandard } from "./repair.js";
+import { httpProvider } from "./providers/http.js";
 import { copilotProvider } from "./providers/copilot.js";
 import { githubModelsProvider } from "./providers/github-models.js";
 import type { AiProvider, ProviderName } from "./providers/types.js";
 import { type OutFile, writeOutputDir } from "./publish/files.js";
+import { GitLabReleases } from "./publish/gitlab.js";
 import { GitHubReleases, parseRepo, RELEASE_ASSET_NAME, type ReleaseAsset, type ReleaseBodyMode } from "./publish/github-release.js";
 import { uploadToS3 } from "./publish/s3.js";
 import { sanitizeNotes } from "./sanitize.js";
@@ -44,6 +49,8 @@ export interface TagloreOptions {
   provider?: ProviderName;
   model?: string;
   copilotToken?: string;
+  openaiApiKey?: string;
+  anthropicApiKey?: string;
   copilotCommand?: string;
   copilotArgs?: string[];
   /** Which release types get AI notes. Others use commit-based notes. Default: major, minor (patches: see patchNotes). */
@@ -60,6 +67,7 @@ export interface TagloreOptions {
   excludes?: string[];
   maxDiffKb?: number;
   language?: string;
+  locales?: string[];
   tone?: string;
   audience?: string;
   productName?: string;
@@ -71,12 +79,19 @@ export interface TagloreOptions {
   githubApiUrl?: string;
   githubServerUrl?: string;
   publishGithubRelease?: boolean;
+  publishGitlabRelease?: boolean;
+  gitlabServer?: string;
+  gitlabToken?: string;
   releaseDraft?: boolean;
   includeCommits?: boolean;
   /** Existing taglore.json to use as latest.json on patch releases (instead of downloading it). */
   baselineFile?: string;
 
   outputDir?: string;
+  portal?: boolean;
+  policyFile?: string;
+  checkOnly?: boolean;
+  webComponentSource?: string;
   s3Uri?: string;
   s3Region?: string;
   dryRun?: boolean;
@@ -170,6 +185,7 @@ export interface TagloreOptions {
 }
 
 export interface TagloreResult {
+  readiness?: ReturnType<typeof evaluatePolicy>;
   version: string;
   previousVersion: string | null;
   releaseType: ReleaseType;
@@ -220,6 +236,12 @@ function makeProvider(o: TagloreOptions): AiProvider | null {
       if (!token) throw new Error("github-models needs a GitHub token (GITHUB_TOKEN with models: read).");
       return githubModelsProvider({ token, model: o.model });
     }
+    case "openai":
+      return httpProvider("openai", o.model, o.openaiApiKey);
+    case "anthropic":
+      return httpProvider("anthropic", o.model, o.anthropicApiKey);
+    case "ollama":
+      return httpProvider("ollama", o.model);
     case "copilot":
       return copilotProvider({
         token: o.copilotToken ?? process.env.COPILOT_GITHUB_TOKEN,
@@ -228,7 +250,7 @@ function makeProvider(o: TagloreOptions): AiProvider | null {
         extraArgs: o.copilotArgs,
       });
     default:
-      throw new Error(`Unknown provider "${o.provider}". Use copilot, github-models or none.`);
+      throw new Error(`Unknown provider "${o.provider}". Use copilot, github-models, openai, anthropic, ollama or none.`);
   }
 }
 
@@ -309,6 +331,16 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   const o = { ...opts };
   const log = o.log ?? consoleLog;
   const cwd = o.cwd ?? process.cwd();
+  if (o.checkOnly) {
+    if (!o.policyFile) throw Error("check requires a policy file");
+    o.dryRun = true;
+  }
+  if (o.policyFile && o.backfill) throw Error("Run backfill separately from policy checks");
+  const { readFile: readPolicy } = await import("node:fs/promises");
+  const { resolve: resolvePolicy } = await import("node:path");
+  const policy = o.policyFile ? PolicySchema.parse(JSON.parse(await readPolicy(resolvePolicy(cwd, o.policyFile), "utf8"))) : null;
+  const locales = o.backfillRun ? [] : localesFor(o.locales);
+  if (locales.length && o.provider === "none") throw Error("Translations require an AI provider");
   const prefix = o.tagPrefix ?? "v";
   const compare = o.compare ?? "auto";
   const standard = standardOf(o);
@@ -335,6 +367,18 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   if (!["replace", "prepend", "append"].includes(releaseBody)) {
     throw new Error(`Invalid release-body "${releaseBody}". Use replace, prepend or append.`);
   }
+  if (o.publishGitlabRelease) {
+    if (o.publishGithubRelease || o.historyBranch || o.releaseDraft || backfill)
+      throw Error("Run GitLab publication separately from GitHub publishing, draft, history-branch and backfill");
+    o.publishGithubRelease = false;
+    o.repository ??= process.env.CI_PROJECT_PATH;
+    o.productName ??= o.repository?.split("/").at(-1);
+    if (!o.unreleased) o.to ??= process.env.CI_COMMIT_TAG;
+  }
+  const lab = o.publishGitlabRelease ? new GitLabReleases({
+    project: o.repository ?? "", server: o.gitlabServer ?? process.env.CI_SERVER_URL,
+    token: o.gitlabToken ?? process.env.GITLAB_TOKEN, jobToken: process.env.CI_JOB_TOKEN,
+  }) : null;
   const repository = o.repository ?? process.env.GITHUB_REPOSITORY;
   const serverUrl = o.githubServerUrl ?? process.env.GITHUB_SERVER_URL ?? "https://github.com";
 
@@ -378,7 +422,7 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
 
   // GitHub access and the stored history (history-file or history-branch), read once.
   const token = o.githubToken ?? process.env.GITHUB_TOKEN;
-  const releases = repository && token ? new GitHubReleases(token, parseRepo(repository), o.githubApiUrl, o.octokitOptions) : null;
+  const releases = !lab && repository && token ? new GitHubReleases(token, parseRepo(repository), o.githubApiUrl, o.octokitOptions) : null;
   const branchDir = (o.historyBranchDir ?? (prefix === "v" ? "" : prefix.replace(/[^A-Za-z0-9._-]/g, "_"))).replace(/^\/+|\/+$/g, "");
   const branchPath = (name: string) => (branchDir ? `${branchDir}/${name}` : name);
   let store: BranchStore | null = null;
@@ -514,10 +558,12 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   }
 
   const publishesRelease = !unreleased && (o.publishGithubRelease ?? true) && !!repository;
+  const projectUrl = lab?.projectUrl ?? (repository ? serverUrl + "/" + repository : null);
+  const labReleaseUrl = lab && !unreleased ? lab.projectUrl + "/releases/" + encodeURIComponent(to) : null;
   const support = buildSupport(
     o,
     vars,
-    sbom && publishesRelease && serverUrl.startsWith("https://")
+    sbom && labReleaseUrl ? labReleaseUrl + "/downloads/sbom.cdx.json" : sbom && publishesRelease && serverUrl.startsWith("https://")
       ? `${serverUrl}/${repository}/releases/download/${encodeURIComponent(to)}/sbom.cdx.json`
       : null,
   );
@@ -538,7 +584,7 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   // 4. Announcement for apps (latest.json)
   let latest: ReleaseNotes | null = announce ? notes : null;
   if (!announce) {
-    latest = await loadBaseline(o, current, tags, prefix, releases, known, log);
+    latest = await loadBaseline(o, current, tags, prefix, lab ?? releases, known, log);
     // Nothing earlier to show (Taglore was adopted on a patch, or no token to fetch it):
     // ship this release's notes, so the app's "What's new" menu still has content.
     // announce stays false, so nobody gets a popup for it.
@@ -549,7 +595,7 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   }
 
   // 5. Render
-  const compareUrl = repository && from ? `${serverUrl}/${repository}/compare/${from}...${unreleased ? toSha : to}` : null;
+  const compareUrl = projectUrl && from ? `${projectUrl}/compare/${from}...${unreleased ? toSha : to}` : null;
   const markdown = renderMarkdown(notes, {
     commits: changes.commits,
     compareUrl,
@@ -579,12 +625,47 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
     files.push({ name: "latest.json", content: JSON.stringify(latest, null, 2) + "\n", contentType: "application/json", cacheControl: "public, max-age=60" });
   }
 
+  if (provider) {
+    for (const locale of locales) {
+      const localized = await translateNotes(notes, locale, provider);
+      const localizedLatest = latest && latest !== notes ? await translateNotes(latest, locale, provider) : null;
+      const terms = compileTerms(o.forbiddenTerms);
+      const issues = styleIssues(localized, changes.commits, terms);
+      if (localizedLatest) issues.push(...styleIssues(localizedLatest, [], terms));
+      if (issues.length) {
+        const message = locale + ": " + issues.join(", ");
+        if (styleCheck === "strict") throw Error(message);
+        remainingStyle.push(message);
+        log.warn(message);
+      }
+      const json = (name: string, n: ReleaseNotes) => files.push({
+        name: name + "." + locale + ".json", content: JSON.stringify(n, null, 2) + "\n",
+        contentType: "application/json", cacheControl: "public, max-age=60",
+      });
+      json("release", localized);
+      if (latest) json("latest", localizedLatest ?? localized);
+      files.push({ name: "RELEASE_NOTES." + locale + ".md", content: renderMarkdown(localized, {
+        commits: changes.commits, compareUrl, includeCommits: o.includeCommits,
+        securitySection: security ? renderSecuritySection(security, o.securityMaxItems, { product: productNameOf(o) }) : undefined,
+      }), contentType: "text/markdown; charset=utf-8", cacheControl: "public, max-age=300" });
+    }
+  }
+
+  if (o.webComponentSource && !o.backfillRun) {
+    files.push({ name: "taglore-whats-new.js", content: o.webComponentSource, contentType: "text/javascript; charset=utf-8", cacheControl: "public, max-age=300" });
+  }
+
   // 5b. History for a changelog page
   const historyLimit = o.historyLimit ?? 20;
   let history: History | null = null;
   if (historyLimit > 0 && releaseType !== "prerelease") {
-    history = await buildHistory({ notes, current, tags, prefix, limit: historyLimit, stored, cwd, releases, log, extra: backfilledNotes });
+    history = await buildHistory({ notes, current, tags, prefix, limit: historyLimit, stored, cwd, releases: lab ?? releases, log, extra: backfilledNotes });
     files.push({ name: "history.json", content: JSON.stringify(history, null, 2) + "\n", contentType: "application/json", cacheControl: "public, max-age=60" });
+  }
+
+  if (o.portal && !o.backfillRun) {
+    files.push({ name: "index.html", content: renderPortal(productNameOf(o), history?.releases ?? [notes], latest, files.map(f => f.name)),
+      contentType: "text/html; charset=utf-8", cacheControl: "public, max-age=60" });
   }
 
   // 5c. Evidence index: every file above with its SHA-256, the commit, and how the notes were checked.
@@ -596,7 +677,7 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
     commit: toSha,
     repository: repository ?? null,
     links: {
-      release: publishesRelease ? `${serverUrl}/${repository}/releases/tag/${encodeURIComponent(to)}` : null,
+      release: labReleaseUrl ? labReleaseUrl : publishesRelease ? `${serverUrl}/${repository}/releases/tag/${encodeURIComponent(to)}` : null,
       compare: compareUrl,
     },
     notes: {
@@ -615,13 +696,17 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
   });
   files.push({ name: "evidence.json", content: JSON.stringify(evidenceIndex, null, 2) + "\n", contentType: "application/json", cacheControl: "public, max-age=300" });
 
+  const readiness = policy ? evaluatePolicy(policy, evidenceIndex) : undefined;
+  if (readiness && !readiness.ready && !o.checkOnly)
+    throw Error("Release policy failed: " + readiness.failures.join(", "));
+
   // 5d. Review page (not part of the published files: it lists commit subjects)
   if (o.previewFile) {
     const { mkdir, writeFile } = await import("node:fs/promises");
     const { dirname, resolve } = await import("node:path");
     const target = resolve(cwd, o.previewFile);
     await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, renderPreview(notes, evidence, { repositoryUrl: repository ? `${serverUrl}/${repository}` : null, context, styleIssues: remainingStyle }), "utf8");
+    await writeFile(target, renderPreview(notes, evidence, { repositoryUrl: projectUrl, context, styleIssues: remainingStyle }), "utf8");
     log.info(`Preview written to ${o.previewFile}`);
   }
 
@@ -637,16 +722,24 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
       writtenFiles = await writeOutputDir(o.outputDir, files, cwd);
       log.info(`Wrote ${writtenFiles.length} files to ${o.outputDir}`);
     }
-    if (unreleased && (o.publishGithubRelease ?? true)) {
+    if (lab && !unreleased) {
+      releaseUrl = await lab.publish(to, toSha, notes.title, markdown, files, releaseBody);
+      log.info("GitLab Release: " + releaseUrl);
+    } else if (unreleased && (o.publishGithubRelease ?? true)) {
       log.info("Unreleased notes: no GitHub Release is created.");
     } else if (o.publishGithubRelease ?? true) {
       if (!releases) throw new Error("Publishing a GitHub Release needs a token and repository (or set publish-github-release: false).");
-      const assets: ReleaseAsset[] = [{ name: RELEASE_ASSET_NAME, content: JSON.stringify(notes, null, 2) + "\n", contentType: "application/json" }];
-      for (const f of files.filter((f) => ["security.json", "sbom.cdx.json", "sbom-image.cdx.json", "vdr.cdx.json", "evidence.json"].includes(f.name))) {
-        assets.push({ name: f.name, content: f.content, contentType: f.contentType });
-      }
-      // Same bytes as history.json, so its hash in evidence.json matches the asset too.
-      if (history) assets.push({ name: HISTORY_ASSET_NAME, content: files.find((f) => f.name === "history.json")!.content, contentType: "application/json" });
+      // Keep the established GitHub names and index the exact bytes attached there.
+      const aliases = new Map([
+        ["index.html", "taglore-changelog.html"], ["release.json", RELEASE_ASSET_NAME], ["history.json", HISTORY_ASSET_NAME],
+        ["latest.json", "taglore-latest.json"], ["RELEASE_NOTES.md", "taglore-notes.md"],
+      ]);
+      const githubIndex = { ...evidenceIndex, files: evidenceIndex.files.map(f => ({ ...f, name: aliases.get(f.name) ?? f.name })) };
+      const assets: ReleaseAsset[] = files.map(f => ({
+        name: aliases.get(f.name) ?? f.name,
+        content: f.name === "evidence.json" ? JSON.stringify(githubIndex, null, 2) + "\n" : f.content,
+        contentType: f.contentType,
+      }));
       const rel = await releases.publish({
         tag: to,
         name: `${to}: ${notes.title}`,
@@ -696,6 +789,7 @@ export async function runTaglore(opts: TagloreOptions = {}): Promise<TagloreResu
     latest,
     markdown,
     files,
+    readiness,
     writtenFiles,
     s3Keys,
     releaseUrl,
@@ -715,7 +809,7 @@ async function loadBaseline(
   current: ReturnType<typeof parseSemver>,
   tags: string[],
   prefix: string,
-  releases: GitHubReleases | null,
+  releases: Pick<GitHubReleases, "readAsset"> | null,
   known: Map<string, ReleaseNotes>,
   log: Logger,
 ): Promise<ReleaseNotes | null> {

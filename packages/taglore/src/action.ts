@@ -53,13 +53,36 @@ async function ensureAnchoreTool(name: "syft" | "grype", version: string): Promi
 
 async function main() {
   const githubToken = input("github-token") ?? process.env.GITHUB_TOKEN;
+  const openaiApiKey = input("openai-api-key");
+  const anthropicApiKey = input("anthropic-api-key");
+  const gitlabToken = input("gitlab-token");
   const copilotToken = input("copilot-token");
   // Outside GitHub Actions, setSecret just prints "::add-mask::<token>" in plain text.
   if (process.env.GITHUB_ACTIONS === "true") {
     if (githubToken) core.setSecret(githubToken);
+    if (openaiApiKey) core.setSecret(openaiApiKey);
+    if (anthropicApiKey) core.setSecret(anthropicApiKey);
+    if (gitlabToken) core.setSecret(gitlabToken);
     if (copilotToken) core.setSecret(copilotToken);
   }
 
+  const command = input("command") ?? "generate";
+  if (command === "verify") {
+    const { verifyBundle } = await import("./verify.js");
+    const dir = input("verify-dir");
+    const { resolve } = await import("node:path");
+    const report = await verifyBundle({
+      dir: dir ? resolve(input("working-directory") ?? process.cwd(), dir) : undefined,
+      gitlab: Boolean(input("gitlab-project")), gitlabToken, gitlabServer: input("gitlab-server"),
+      repo: dir ? undefined : input("gitlab-project") ?? input("verify-repo") ?? process.env.GITHUB_REPOSITORY,
+      version: input("to"), commit: input("verify-commit"), token: githubToken,
+    });
+    core.setOutput("verified", String(report.ok));
+    if (!report.ok) throw Error(report.errors.join("\n"));
+    core.info("Verified " + report.files.join(", "));
+    return;
+  }
+  if (command !== "generate" && command !== "check") throw Error("Unknown command " + command);
   const from = input("from");
   const provider = (input("ai-provider") ?? "copilot") as ProviderName;
   const copilotCommand = provider === "copilot" ? await ensureCopilot(input("copilot-version") ?? "latest") : undefined;
@@ -70,7 +93,14 @@ async function main() {
   const grypeCommand = security ? await ensureAnchoreTool("grype", input("grype-version") ?? "latest") : undefined;
 
   const result = await runTaglore({
+    checkOnly: command === "check",
+    policyFile: input("policy-file"),
+    openaiApiKey,
+    anthropicApiKey,
     copilotCommand,
+    webComponentSource: bool("web-components", false)
+      ? await (await import("node:fs/promises")).readFile(new URL("./whats-new.js", import.meta.url), "utf8")
+      : undefined,
     security,
     securityFailOn: input("security-fail-on") as "none" | "critical" | "high" | "medium" | "low" | undefined,
     securityMaxItems: input("security-max-items") ? Number(input("security-max-items")) : undefined,
@@ -115,22 +145,34 @@ async function main() {
     announceOn: list<ReleaseType>("announce-on"),
     excludes: list<string>("exclude"),
     maxDiffKb: input("max-diff-kb") ? Number(input("max-diff-kb")) : undefined,
+    locales: list<string>("locales"),
     language: input("language"),
     tone: input("tone"),
     audience: input("audience"),
     productName: input("product-name"),
     instructions: input("instructions"),
     githubToken,
+    publishGitlabRelease: bool("publish-gitlab-release", false),
+    gitlabServer: input("gitlab-server"),
+    gitlabToken,
+    repository: bool("publish-gitlab-release", false) ? input("gitlab-project") : undefined,
     publishGithubRelease: bool("publish-github-release", true),
     releaseDraft: bool("release-draft", false),
     includeCommits: bool("include-commits", true),
     baselineFile: input("baseline-file"),
+    portal: bool("portal", false),
     outputDir: input("output-dir"),
     s3Uri: input("s3-uri"),
     s3Region: input("s3-region"),
     dryRun: bool("dry-run", false),
     log: { info: (m) => core.info(m), warn: (m) => core.warning(m) },
   });
+
+  if (result.readiness) {
+    core.setOutput("ready", String(result.readiness.ready));
+    if (!result.readiness.ready) throw Error(result.readiness.failures.join("\n"));
+    if (command === "check") return core.info("Release ready");
+  }
 
   // Artifact upload (optional): same files, for a later job such as a Docker build.
   const artifactName = input("upload-artifact");
@@ -163,23 +205,8 @@ async function main() {
   core.setOutput("release-url", result.releaseUrl ?? "");
   core.setOutput("markdown", result.markdown);
   core.setOutput("json", JSON.stringify(result.notes));
-  // Optional: ship the web components with the notes, so the app serves them itself (no CDN, no npm).
-  const outDir = input("output-dir");
-  if (bool("web-components", false) && outDir && !bool("dry-run", false)) {
-    const { copyFile, mkdir } = await import("node:fs/promises");
-    const { resolve, join } = await import("node:path");
-    const { fileURLToPath } = await import("node:url");
-    const dir = resolve(input("working-directory") ?? process.cwd(), outDir);
-    await mkdir(dir, { recursive: true });
-    const target = join(dir, "taglore-whats-new.js");
-    await copyFile(fileURLToPath(new URL("./whats-new.js", import.meta.url)), target);
-    core.info(`Wrote the web components to ${target}`);
-    core.setOutput("web-components-path", target);
-  } else if (bool("web-components", false) && !outDir) {
-    core.warning("web-components needs output-dir; nothing was written.");
-  }
-
   const byName = (n: string) => result.writtenFiles.find((p) => p.endsWith(`/${n}`)) ?? "";
+  core.setOutput("web-components-path", byName("taglore-whats-new.js"));
   core.setOutput("latest-json-path", byName("latest.json"));
   core.setOutput("release-json-path", byName("release.json"));
   core.setOutput("markdown-path", byName("RELEASE_NOTES.md"));

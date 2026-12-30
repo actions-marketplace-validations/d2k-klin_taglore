@@ -9,7 +9,9 @@ import type { ProviderName } from "./providers/types.js";
 const HELP = `taglore ${TAGLORE_VERSION}: AI-written release notes from git tags
 
 Usage
-  taglore generate [options]
+  taglore generate [options] [--policy <file>]\n  taglore check --policy <file> [generate options] [--json]
+  taglore verify --dir <folder> [--commit <sha>] [--version <tag>] [--json]
+  taglore verify --repo <owner/name> --version <tag> [--gitlab] [--json]
 
 Versions
   --to <ref>              Release tag (default: tag on HEAD, or GITHUB_REF)
@@ -21,12 +23,13 @@ Versions
   --unreleased-label <l>  Version label for --unreleased (default: Unreleased)
 
 AI
-  --provider <name>       copilot | github-models | none (default: copilot)
+  --provider <name>       copilot | github-models | openai | anthropic | ollama | none (default: copilot)
   --model <id>            Model id passed to the provider
   --ai-for <types>        Release types that get AI notes (default: major,minor)
   --patch-notes <m>       commits | ai | announce: how patch releases are written (default: ai)
   --backfill <n>          Onboarding: also write notes for up to n earlier tags (max 50)
   --on-ai-failure <m>     fallback | fail (default: fallback)
+  --locale <tag>          Translate release notes and announcement (repeatable, e.g. de or fr-CA)
   --language <lang>       Default: English
   --tone <text>           Default: "friendly and concise"
   --audience <text>       Default: "end users of the application"
@@ -60,9 +63,12 @@ Review and history
   --history-branch <b>    Keep history.json and latest.json in this branch (needs a token)
 
 Output
+  --portal                Include a static searchable changelog and evidence downloads in index.html
   --out <dir>             Write latest.json, release.json, RELEASE_NOTES.md here
+  --gitlab                 Publish a GitLab Release and Generic Package (CI_JOB_TOKEN or GITLAB_TOKEN)
+  --gitlab-server <url>    HTTPS instance (default: CI_SERVER_URL or https://gitlab.com)
   --github / --no-github  Create or update the GitHub Release (default: --no-github in the CLI)
-  --repo <owner/name>     Repository for GitHub publishing (default: GITHUB_REPOSITORY)
+  --repo <owner/name>     GitHub owner/repo or GitLab group/project (defaults to CI repository)
   --draft                 Create the GitHub Release as draft
   --release-body <m>      replace | prepend | append, for a release that already has a body
   --s3 <uri>              Upload the files to s3://bucket/prefix/
@@ -72,7 +78,7 @@ Output
   --dry-run               Print the notes, publish nothing
   --json                  Print the result as JSON instead of Markdown
 
-Tokens are read from GITHUB_TOKEN and COPILOT_GITHUB_TOKEN.
+Tokens are read from GITHUB_TOKEN, COPILOT_GITHUB_TOKEN, OPENAI_API_KEY or ANTHROPIC_API_KEY.
 `;
 
 function list<T extends string>(v: string | undefined): T[] | undefined {
@@ -80,9 +86,32 @@ function list<T extends string>(v: string | undefined): T[] | undefined {
 }
 
 async function main() {
+  if (process.argv[2] === "verify") {
+    const { verifyBundle } = await import("./verify.js");
+    const { values } = parseArgs({ args: process.argv.slice(3), options: {
+      gitlab: { type: "boolean" }, "gitlab-server": { type: "string" },
+      dir: { type: "string" }, repo: { type: "string" }, version: { type: "string" },
+      commit: { type: "string" }, json: { type: "boolean" }, help: { type: "boolean" },
+    } });
+    if (values.help) return console.log(HELP);
+    const report = await verifyBundle({
+      ...values, token: process.env.GITHUB_TOKEN, gitlabServer: values["gitlab-server"],
+      repo: values.repo ?? (values.gitlab ? process.env.CI_PROJECT_PATH : undefined),
+      version: values.version ?? (values.gitlab ? process.env.CI_COMMIT_TAG : undefined),
+    });
+    if (values.json) console.log(JSON.stringify(report));
+    else {
+      for (const file of report.files) console.log("OK " + file);
+      for (const error of report.errors) console.error(error);
+      console.log(report.ok ? "Evidence verified" : "Verification failed");
+    }
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      policy: { type: "string" },
       to: { type: "string" },
       from: { type: "string" },
       compare: { type: "string" },
@@ -93,13 +122,17 @@ async function main() {
       "patch-notes": { type: "string" },
       backfill: { type: "string" },
       "on-ai-failure": { type: "string" },
+      locale: { type: "string", multiple: true },
       language: { type: "string" },
       tone: { type: "string" },
       audience: { type: "string" },
       instructions: { type: "string" },
       exclude: { type: "string", multiple: true },
       "max-diff-kb": { type: "string" },
+      portal: { type: "boolean" },
       out: { type: "string" },
+      gitlab: { type: "boolean" },
+      "gitlab-server": { type: "string" },
       github: { type: "boolean" },
       "no-github": { type: "boolean" },
       repo: { type: "string" },
@@ -140,10 +173,13 @@ async function main() {
   });
 
   if (values.version) return console.log(TAGLORE_VERSION);
-  if (values.help || positionals[0] !== "generate") return console.log(HELP);
+  const checkOnly = positionals[0] === "check";
+  if (values.help || (!checkOnly && positionals[0] !== "generate")) return console.log(HELP);
 
   const quiet = Boolean(values.json);
   const result = await runTaglore({
+    policyFile: values.policy,
+    checkOnly,
     to: values.to,
     from: values.from,
     compare: (values.compare as CompareMode | undefined) ?? (values.from ? "explicit" : "auto"),
@@ -155,12 +191,16 @@ async function main() {
     backfill: values.backfill !== undefined ? Number(values.backfill) : undefined,
     onAiFailure: values["on-ai-failure"] as "fallback" | "fail" | undefined,
     language: values.language,
+    locales: values.locale,
     tone: values.tone,
     audience: values.audience,
     instructions: values.instructions,
     excludes: values.exclude,
     maxDiffKb: values["max-diff-kb"] ? Number(values["max-diff-kb"]) : undefined,
+    portal: values.portal,
     outputDir: values.out,
+    publishGitlabRelease: values.gitlab,
+    gitlabServer: values["gitlab-server"],
     publishGithubRelease: Boolean(values.github) && !values["no-github"],
     repository: values.repo,
     releaseDraft: values.draft,
@@ -195,6 +235,12 @@ async function main() {
     log: quiet ? { info: () => {}, warn: (m) => console.error(`warning: ${m}`) } : undefined,
   });
 
+  if (checkOnly && result.readiness) {
+    const report = result.readiness;
+    console.log(values.json ? JSON.stringify(report) : report.ready ? "Release ready" : report.failures.join("\n"));
+    if (!report.ready) process.exitCode = 1;
+    return;
+  }
   if (values.json) console.log(JSON.stringify({ ...result, files: result.files.map((f) => f.name) }, null, 2));
   else if (values["dry-run"] || !values.out) console.log(`\n${result.markdown}`);
 }

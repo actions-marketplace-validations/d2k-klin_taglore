@@ -6,6 +6,17 @@ branding:
   color: orange
 
 inputs:
+  policy-file:
+    description: JSON release policy. Required for check and optional for generate.
+  command:
+    description: Generate notes or verify an existing evidence bundle (generate, check or verify).
+    default: generate
+  verify-dir:
+    description: Local evidence folder for verification instead of a GitHub Release.
+  verify-repo:
+    description: GitHub owner/repo for verification. Defaults to this repository. Set to with the tag.
+  verify-commit:
+    description: Expected full commit SHA for evidence verification.
   # Versions
   to:
     description: Release tag. Default is the tag that triggered the workflow.
@@ -26,8 +37,12 @@ inputs:
     required: false
 
   # AI
+  openai-api-key:
+    description: OpenAI API key for ai-provider openai. Use a secret and specify model.
+  anthropic-api-key:
+    description: Anthropic API key for ai-provider anthropic. Use a secret and specify model.
   ai-provider:
-    description: "copilot | github-models | none"
+    description: "copilot | github-models | openai | anthropic | ollama | none"
     required: false
     default: copilot
   model:
@@ -59,6 +74,8 @@ inputs:
     description: "fallback (commit-based notes, keep going) | fail"
     required: false
     default: fallback
+  locales:
+    description: Additional translation locales, comma separated (for example de,fr-CA). Requires an AI provider.
   language:
     description: Language of the notes.
     required: false
@@ -175,6 +192,15 @@ inputs:
     required: false
 
   # Outputs
+  publish-gitlab-release:
+    description: Publish to GitLab instead. Disable publish-github-release and provide gitlab-project and gitlab-token.
+    default: "false"
+  gitlab-project:
+    description: GitLab namespace/project including subgroups.
+  gitlab-server:
+    description: HTTPS GitLab instance URL. Defaults to https://gitlab.com.
+  gitlab-token:
+    description: GitLab API token with package and release write access.
   publish-github-release:
     description: Create or update the GitHub Release for the tag and attach taglore.json.
     required: false
@@ -191,6 +217,9 @@ inputs:
     description: Add a collapsible commit list to the Markdown.
     required: false
     default: "true"
+  portal:
+    description: Include a searchable standalone changelog and evidence downloads in index.html.
+    default: "false"
   output-dir:
     description: Write latest.json, release.json and RELEASE_NOTES.md to this folder, inside the Docker build context, e.g. release-notes (copy it in your Dockerfile) or public/release-notes (Next.js).
     required: false
@@ -228,6 +257,10 @@ inputs:
     required: false
 
 outputs:
+  ready:
+    description: Whether the release passed its policy checks.
+  verified:
+    description: Whether the evidence bundle passed verification.
   context-truncated:
     description: "\"true\" when the release was larger than max-diff-kb and the AI saw only part of it (the log lists what was left out)"
   style-issues:
@@ -243,7 +276,7 @@ outputs:
   announce:
     description: "true when this release creates a new in-app announcement"
   provider:
-    description: Who wrote the notes (copilot, github-models or fallback).
+    description: AI provider name or fallback for commit-based notes.
   release-url:
     description: URL of the GitHub Release.
   markdown:

@@ -20,6 +20,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: TZ=America/Los_Angeles npm test -w @taglore/whats-new
       - run: npm run build
       - name: The self-contained CLI runs without node_modules
         run: |
@@ -27,6 +28,15 @@ jobs:
           cd "$RUNNER_TEMP/cli"
           node taglore.mjs --version
           node taglore.mjs --help | grep -q -- "--history-branch"
+      - name: Check CLI and GitLab publishing support
+        run: |
+          node packages/taglore/dist/cli.js --help | grep -q -- '--gitlab'
+          scripts/scenario-repo.sh "$RUNNER_TEMP/cross-platform"
+          cli="$RUNNER_TEMP/cli/taglore.mjs"
+          cd "$RUNNER_TEMP/cross-platform"
+          node "$cli" generate --to v1.1.0 --provider none --portal --out public
+          node "$cli" verify --dir public --version v1.1.0 --commit "$(git rev-parse v1.1.0)"
+          test -s public/index.html
       - name: dist/ and schema/ are up to date
         run: |
           if ! git diff --exit-code -- dist schema; then
@@ -68,7 +78,41 @@ jobs:
           test "$(jq -r '.highlights[0].commits | length' "$RUNNER_TEMP/demo/out/release.json")" = "1"
           test -s "$RUNNER_TEMP/demo/review/preview.html"
           test ! -e "$RUNNER_TEMP/demo/out/preview.html"
+          jq -e '.files[] | select(.name=="taglore-whats-new.js")' "$RUNNER_TEMP/demo/out/evidence.json"
           grep -q "taglore-changelog" "$RUNNER_TEMP/demo/out/taglore-whats-new.js"
+
+      - name: Verify the generated bundle
+        uses: ./
+        with:
+          command: verify
+          verify-dir: ${{ runner.temp }}/demo/out
+          to: v1.1.0
+
+      - name: Start an Ollama fixture without credentials
+        run: |
+          node -e '
+            require("node:http").createServer((req, res) => {
+              if (req.url !== "/api/chat") return res.writeHead(404).end();
+              const notes = {title: "Search", summary: "Find results faster."};
+              res.end(JSON.stringify({message: {content: JSON.stringify(notes)}}));
+            }).listen(11434, "127.0.0.1");
+          ' > "$RUNNER_TEMP/ollama.log" 2>&1 &
+      - id: local-model
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/demo
+          to: v1.1.0
+          ai-provider: ollama
+          model: test
+          locales: de
+          output-dir: translated
+          on-ai-failure: fail
+          publish-github-release: false
+          github-token: ""
+      - run: |
+          test "${{ steps.local-model.outputs.provider }}" = ollama
+          test -s "$RUNNER_TEMP/demo/translated/release.de.json"
+          test -s "$RUNNER_TEMP/demo/translated/latest.de.json"
 
   release-scenarios:
     # The real action (uses: ./) against one fixture repo, once per release scenario.
@@ -187,6 +231,12 @@ jobs:
           output-dir: out-a
       - name: Build an old and a new image (Alpine 3.14.0 -> 3.20.3)
         run: |
+          for version in 3.14.0 3.20.3; do
+            docker pull "alpine:$version" || {
+              docker pull "mirror.gcr.io/library/alpine:$version"
+              docker tag "mirror.gcr.io/library/alpine:$version" "alpine:$version"
+            }
+          done
           printf 'FROM alpine:3.14.0\n' | docker build -q -t taglore-demo:v1.0.0 -
           printf 'FROM alpine:3.20.3\nCOPY out-a/ /srv/release-notes/\n' > "$RUNNER_TEMP/sec/Dockerfile.ci"
           docker build -q -t taglore-demo:v1.1.0 -f "$RUNNER_TEMP/sec/Dockerfile.ci" "$RUNNER_TEMP/sec"
